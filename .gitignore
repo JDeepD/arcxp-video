@@ -1,0 +1,26 @@
+# Built binaries
+/bin/
+/dist/
+/arcxp-video
+arcxp-video-*
+
+# Local runtime state
+.env
+*.db
+*.db-wal
+*.db-shm
+backups/
+pool/
+logs/
+*.lock
+*.part
+*.part.json
+*.ndjson
+*.ndjson.gz
+*.jsonl
+*.csv
+
+# OS / editor
+.DS_Store
+.idea/
+.vscode/
