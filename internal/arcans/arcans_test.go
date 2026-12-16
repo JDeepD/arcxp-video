@@ -30,14 +30,23 @@ const realANS = `{
 }`
 
 func TestParseVideoRealPayload(t *testing.T) {
-	v, err := ParseVideo([]byte(realANS), SelectOptions{})
+	// Default (best): the 1280x720 @ 3000 kbps HLS master beats the 960x540 MP4.
+	best, err := ParseVideo([]byte(realANS), SelectOptions{})
+	if err != nil {
+		t.Fatalf("ParseVideo: %v", err)
+	}
+	if !best.HasStream || best.StreamKind != KindHLS || !strings.HasSuffix(best.Stream.URL, "hlsv4_master.m3u8") || best.Stream.Height != 720 {
+		t.Fatalf("best should select the HLS master: %+v (%s)", best.Stream, best.StreamKind)
+	}
+
+	v, err := ParseVideo([]byte(realANS), SelectOptions{Rendition: RenditionMP4})
 	if err != nil {
 		t.Fatalf("ParseVideo: %v", err)
 	}
 	if v.RemoteID != "76d123aa-870f-45a1-a9de-cfef32570752" || v.VideoType != "clip" || v.DurationMS != 102000 {
 		t.Fatalf("unexpected video: %+v", v)
 	}
-	if !v.HasStream || !strings.HasSuffix(v.Stream.URL, "file_960x540-1600-v4.mp4") || v.Stream.Bitrate != 1600 || v.Stream.Filesize != 22439590 {
+	if !v.HasStream || v.StreamKind != KindMP4 || !strings.HasSuffix(v.Stream.URL, "file_960x540-1600-v4.mp4") || v.Stream.Bitrate != 1600 || v.Stream.Filesize != 22439590 {
 		t.Fatalf("unexpected selected stream: %+v", v.Stream)
 	}
 	if !strings.Contains(v.ThumbnailURL, "d29sjhnsdwps24") {
@@ -235,5 +244,67 @@ func TestSidecarMarshalDropsInvalidANS(t *testing.T) {
 	}
 	if !json.Valid(b) || strings.Contains(string(b), "arc_ans") || !strings.Contains(string(b), SidecarSchema) {
 		t.Fatalf("unexpected sidecar: %s", b)
+	}
+}
+
+func TestSelectStreamRenditionModes(t *testing.T) {
+	// Mirrors real Arc ANS: four HLS "ts" renditions and one progressive MP4.
+	streams := []Stream{
+		{URL: "https://c/x/mobile.m3u8", StreamType: "ts", Bitrate: 580, Width: 640, Height: 360},
+		{URL: "https://c/x/file_960x540-1600-v4.m3u8", StreamType: "ts", Bitrate: 1600, Width: 960, Height: 540},
+		{URL: "https://c/x/hlsv4_master.m3u8", StreamType: "ts", Bitrate: 3000, Width: 1280, Height: 720},
+		{URL: "https://c/x/file_1280x720-2000-v4.m3u8", StreamType: "ts", Bitrate: 2000, Width: 1280, Height: 720},
+		{URL: "https://c/x/file_960x540-1600-v4.mp4", StreamType: "mp4", Bitrate: 1600, Width: 960, Height: 540, Filesize: 22439590},
+		{URL: "https://c/x/manifest.mpd", StreamType: "dash", Bitrate: 9000, Width: 1920, Height: 1080},
+	}
+	cases := []struct {
+		name     string
+		opts     SelectOptions
+		wantURL  string
+		wantKind string
+	}{
+		{"best default", SelectOptions{}, "https://c/x/hlsv4_master.m3u8", KindHLS},
+		{"best explicit", SelectOptions{Rendition: "BEST"}, "https://c/x/hlsv4_master.m3u8", KindHLS},
+		{"mp4 only", SelectOptions{Rendition: RenditionMP4}, "https://c/x/file_960x540-1600-v4.mp4", KindMP4},
+		{"hls only", SelectOptions{Rendition: RenditionHLS}, "https://c/x/hlsv4_master.m3u8", KindHLS},
+		// Exact bitrate + resolution tie between HLS and MP4: the progressive file wins.
+		{"best tie prefers mp4", SelectOptions{MaxBitrate: 1600}, "https://c/x/file_960x540-1600-v4.mp4", KindMP4},
+		{"hls capped bitrate", SelectOptions{Rendition: RenditionHLS, MaxBitrate: 2500}, "https://c/x/file_1280x720-2000-v4.m3u8", KindHLS},
+		{"best capped height", SelectOptions{MaxHeight: 540}, "https://c/x/file_960x540-1600-v4.mp4", KindMP4},
+		{"hls capped height", SelectOptions{Rendition: RenditionHLS, MaxHeight: 540}, "https://c/x/file_960x540-1600-v4.m3u8", KindHLS},
+		{"all capped falls back to smallest", SelectOptions{MaxBitrate: 100}, "https://c/x/mobile.m3u8", KindHLS},
+	}
+	for _, tc := range cases {
+		got, kind, ok := SelectStream(streams, tc.opts)
+		if !ok || got.URL != tc.wantURL || kind != tc.wantKind {
+			t.Errorf("%s: got %s (%s, ok=%v), want %s (%s)", tc.name, got.URL, kind, ok, tc.wantURL, tc.wantKind)
+		}
+	}
+
+	// Tie order must not depend on input order.
+	tie := []Stream{
+		{URL: "https://c/z.m3u8", StreamType: "hls", Bitrate: 1000, Width: 640, Height: 360, Filesize: 999},
+		{URL: "https://c/a.mp4", StreamType: "mp4", Bitrate: 1000, Width: 640, Height: 360, Filesize: 1},
+	}
+	for i := 0; i < 2; i++ {
+		got, kind, _ := SelectStream(tie, SelectOptions{})
+		if kind != KindMP4 || got.URL != "https://c/a.mp4" {
+			t.Fatalf("exact tie should prefer mp4, got %+v (%s)", got, kind)
+		}
+		tie[0], tie[1] = tie[1], tie[0]
+	}
+
+	if _, _, ok := SelectStream(streams[4:5], SelectOptions{Rendition: RenditionHLS}); ok {
+		t.Fatal("hls mode must not select a progressive MP4")
+	}
+	if _, _, ok := SelectStream(streams[5:], SelectOptions{}); ok {
+		t.Fatal("DASH-only streams must not select anything")
+	}
+	if StreamKind(Stream{URL: "https://c/x.m3u8?sig=1"}) != KindHLS || StreamKind(Stream{URL: "https://c/x.mp4", StreamType: "hls"}) != KindHLS ||
+		StreamKind(Stream{URL: "https://c/x.m3u8", StreamType: "mp4"}) != KindMP4 || StreamKind(Stream{URL: "https://c/x"}) != "" {
+		t.Fatal("StreamKind classification wrong")
+	}
+	if _, err := ParseRendition("dash"); err == nil {
+		t.Fatal("ParseRendition should reject unknown modes")
 	}
 }

@@ -16,6 +16,9 @@ jobs:
         with:
           go-version-file: go.mod
 
+      - name: Install ffmpeg (HLS remux tests)
+        run: sudo apt-get update && sudo apt-get install -y --no-install-recommends ffmpeg
+
       - name: Vet
         run: go vet ./...
 
@@ -37,3 +40,26 @@ jobs:
           if command -v shellcheck >/dev/null 2>&1; then
             shellcheck install.sh
           fi
+
+  docker:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: docker/setup-buildx-action@v3
+
+      - name: Build image (no push)
+        uses: docker/build-push-action@v6
+        with:
+          context: .
+          platforms: linux/amd64
+          push: false
+          load: true
+          tags: arcxp-video:ci
+          build-args: |
+            VERSION=ci-${{ github.sha }}
+
+      - name: Smoke test image
+        run: |
+          docker run --rm arcxp-video:ci --version
+          docker run --rm --entrypoint ffmpeg arcxp-video:ci -hide_banner -version | head -1

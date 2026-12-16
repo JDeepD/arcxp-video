@@ -40,8 +40,11 @@ type Config struct {
 	TimeoutSec  int
 	MinFreeGB   float64
 	UserAgent   string
+	FFmpegPath  string // ffmpeg binary for lossless HLS -> MP4 remux
 
-	// Stream selection caps applied at seed time (0 = no cap)
+	// Stream selection applied at seed time: rendition mode (best, mp4, hls)
+	// and caps (0 = no cap)
+	Rendition  string
 	MaxBitrate int
 	MaxHeight  int
 }
@@ -77,7 +80,9 @@ func FromEnv() Config {
 		TimeoutSec:  envInt("ARCXP_VIDEO_TIMEOUT_SEC", 120),
 		MinFreeGB:   envFloat("ARCXP_VIDEO_MIN_FREE_GB", 10),
 		UserAgent:   envStr("ARCXP_VIDEO_USER_AGENT", "arcxp-video/1.0"),
+		FFmpegPath:  envStr("ARCXP_VIDEO_FFMPEG", "ffmpeg"),
 
+		Rendition:  strings.ToLower(envStr("ARCXP_VIDEO_RENDITION", "best")),
 		MaxBitrate: envInt("ARCXP_VIDEO_MAX_BITRATE", 0),
 		MaxHeight:  envInt("ARCXP_VIDEO_MAX_HEIGHT", 0),
 	}

@@ -51,6 +51,18 @@ func init() {
 			fmt.Fprintf(out, "  downloaded=%s  declared=%s  declared_remaining=%s\n\n",
 				formatBytes(v.DownloadedBytes), formatBytes(v.DeclaredBytes), formatBytes(v.DeclaredRemainingBytes))
 
+			if len(sum.StreamTypes) > 0 {
+				fmt.Fprintln(out, "Stream types (videos with a stream URL):")
+				tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)
+				fmt.Fprintln(tw, "TYPE\tTOTAL\tPENDING\tIN_PROGRESS\tCOMPLETED\tFAIL_PERM\tFAIL_TRANS\tDOWNLOADED\tDECLARED")
+				for _, t := range sum.StreamTypes {
+					fmt.Fprintf(tw, "%s\t%d\t%d\t%d\t%d\t%d\t%d\t%s\t%s\n", t.StreamType, t.Total, t.Pending, t.InProgress,
+						t.Completed, t.FailedPermanent, t.FailedTransient, formatBytes(t.DownloadedBytes), formatBytes(t.DeclaredBytes))
+				}
+				_ = tw.Flush()
+				fmt.Fprintln(out)
+			}
+
 			if len(sum.Companions) > 0 {
 				fmt.Fprintln(out, "Companions:")
 				tw := tabwriter.NewWriter(out, 0, 2, 2, ' ', 0)

@@ -23,6 +23,7 @@ type ExportVideo struct {
 	CanonicalWebsite string
 	CanonicalURL     string
 	StreamURL        string
+	StreamType       string
 	StreamWidth      int
 	StreamHeight     int
 	StreamBitrate    int
@@ -98,7 +99,7 @@ func (s *Store) StreamExport(ctx context.Context, q ExportQuery, fn func(ExportV
 		rows, err := s.db.QueryContext(ctx, fmt.Sprintf(`
 SELECT v.remote_id, COALESCE(v.video_type, ''), COALESCE(v.title, ''), COALESCE(v.description, ''),
        COALESCE(v.duration_ms, 0), COALESCE(v.canonical_website, ''), COALESCE(v.canonical_url, ''),
-       v.stream_url, COALESCE(v.stream_width, 0), COALESCE(v.stream_height, 0), COALESCE(v.stream_bitrate, 0),
+       v.stream_url, v.stream_type, COALESCE(v.stream_width, 0), COALESCE(v.stream_height, 0), COALESCE(v.stream_bitrate, 0),
        COALESCE(v.declared_size, 0), v.pool_rel, v.status, v.permanent, v.attempts, COALESCE(v.http_status, 0),
        COALESCE(v.error, ''), COALESCE(v.mime_type, ''), COALESCE(v.file_size, 0), COALESCE(v.etag, ''),
        COALESCE(v.sha256, ''), COALESCE(v.md5, ''), COALESCE(v.rmt_created, ''), COALESCE(v.rmt_published, ''),
@@ -113,7 +114,7 @@ ORDER BY v.created_at ASC, v.remote_id ASC LIMIT ?`, joinWhere(where)), args...)
 			var v ExportVideo
 			var perm int
 			if err := rows.Scan(&v.RemoteID, &v.VideoType, &v.Title, &v.Description, &v.DurationMS, &v.CanonicalWebsite,
-				&v.CanonicalURL, &v.StreamURL, &v.StreamWidth, &v.StreamHeight, &v.StreamBitrate, &v.DeclaredSize,
+				&v.CanonicalURL, &v.StreamURL, &v.StreamType, &v.StreamWidth, &v.StreamHeight, &v.StreamBitrate, &v.DeclaredSize,
 				&v.PoolRel, &v.Status, &perm, &v.Attempts, &v.HTTPStatus, &v.Error, &v.MimeType, &v.FileSize, &v.ETag,
 				&v.SHA256, &v.MD5, &v.RmtCreated, &v.RmtPublished, &v.RmtModified, &v.DownloadedAt, &v.CreatedAt, &v.UpdatedAt); err != nil {
 				rows.Close()

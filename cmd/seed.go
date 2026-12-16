@@ -28,6 +28,7 @@ func init() {
 		modTo           string
 		limit           int
 		batchSize       int
+		rendition       string
 		maxBitrate      int
 		maxHeight       int
 		noBackup        bool
@@ -48,8 +49,16 @@ from the Arc migration map table (--from-mysql [--tunnel]):
                          (content_elements, lead art, and video references)
   --source-mode all      map, then stories
 
-The highest-bitrate progressive MP4 is selected (optionally capped with
---max-bitrate/--max-height). Completed download state is NEVER reset by re-seeding.
+--rendition chooses which streams[] entries qualify:
+
+  best  highest bitrate, then resolution, across progressive MP4 and HLS (.m3u8);
+        an exact quality tie prefers the progressive MP4 (default)
+  mp4   progressive MP4 only (v0.1.0 behavior)
+  hls   HLS only (downloaded segment by segment, remuxed losslessly with ffmpeg)
+
+Selection can be capped with --max-bitrate/--max-height. Videos with no matching
+rendition are recorded as permanent failures; re-seeding with another --rendition
+requeues them. Completed download state is NEVER reset by re-seeding.
 Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if manifestPath == "" && !fromMySQL {
@@ -58,8 +67,8 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 			if manifestPath != "" && fromMySQL {
 				return fmt.Errorf("cannot specify both --manifest and --from-mysql")
 			}
-			mode := strings.ToLower(strings.TrimSpace(sourceMode))
-			switch mode {
+			srcMode := strings.ToLower(strings.TrimSpace(sourceMode))
+			switch srcMode {
 			case source.ModeMap, source.ModeStories, source.ModeAll:
 			default:
 				return fmt.Errorf("invalid --source-mode %q (valid: map, stories, all)", sourceMode)
@@ -69,6 +78,10 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 			}
 			if _, _, err := source.ParseDateBound(modTo, true); err != nil {
 				return fmt.Errorf("invalid --to: %w", err)
+			}
+			mode, err := arcans.ParseRendition(rendition)
+			if err != nil {
+				return fmt.Errorf("invalid --rendition: %w", err)
 			}
 			if prefix := strings.Trim(cfg.PoolPrefix, "/"); prefix != "" && config.SafeRelPath(prefix) == "" {
 				return fmt.Errorf("invalid --pool-prefix %q", cfg.PoolPrefix)
@@ -111,7 +124,7 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 			builder := source.Builder{
 				PoolPrefix: strings.Trim(cfg.PoolPrefix, "/"),
 				Registry:   reg,
-				Select:     arcans.SelectOptions{MaxBitrate: maxBitrate, MaxHeight: maxHeight},
+				Select:     arcans.SelectOptions{Rendition: mode, MaxBitrate: maxBitrate, MaxHeight: maxHeight},
 			}
 			emit := func(items []store.SeedVideo) (store.SeedStats, error) { return st.UpsertSeedBatch(items) }
 			started := time.Now()
@@ -126,8 +139,8 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 				if err != nil {
 					return err
 				}
-				fmt.Fprintf(out, "seed (manifest) done in %s: lines=%d videos=%d skipped=%d %s\n",
-					time.Since(started).Round(time.Millisecond), sum.LinesRead, sum.VideosMatched, sum.RowsSkipped, seedStatsLine(sum.Stats))
+				fmt.Fprintf(out, "seed (manifest, rendition=%s) done in %s: lines=%d videos=%d skipped=%d %s\n",
+					mode, time.Since(started).Round(time.Millisecond), sum.LinesRead, sum.VideosMatched, sum.RowsSkipped, seedStatsLine(sum.Stats))
 				return nil
 			}
 
@@ -143,15 +156,15 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 			}
 			defer ms.Close()
 			sum, err := ms.StreamVideos(cmd.Context(), source.MySQLOptions{
-				Mode: mode, MapTable: mapTable, PostType: postType, StoriesPostType: storiesPostType,
+				Mode: srcMode, MapTable: mapTable, PostType: postType, StoriesPostType: storiesPostType,
 				Websites: websites, Builder: builder, ModFrom: modFrom, ModTo: modTo,
 				Limit: limit, BatchSize: batchSize,
 			}, emit)
 			if err != nil {
 				return err
 			}
-			fmt.Fprintf(out, "seed (mysql %s) done in %s: rows=%d skipped=%d videos=%d %s\n",
-				mode, time.Since(started).Round(time.Millisecond), sum.RowsRead, sum.RowsSkipped, sum.VideosEmitted, seedStatsLine(sum.Stats))
+			fmt.Fprintf(out, "seed (mysql %s, rendition=%s) done in %s: rows=%d skipped=%d videos=%d %s\n",
+				srcMode, mode, time.Since(started).Round(time.Millisecond), sum.RowsRead, sum.RowsSkipped, sum.VideosEmitted, seedStatsLine(sum.Stats))
 			return nil
 		},
 	}
@@ -169,8 +182,9 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 	f.StringVar(&modTo, "to", "", "Filter modified timestamp <= value (YYYY-MM-DD or RFC3339)")
 	f.IntVar(&limit, "limit", 0, "Maximum videos (manifest) or map rows per mode (mysql) to seed (0 = unlimited)")
 	f.IntVar(&batchSize, "batch-size", 500, "Rows per SQLite upsert transaction / MySQL page")
-	f.IntVar(&maxBitrate, "max-bitrate", cfg.MaxBitrate, "Prefer MP4 renditions at or below this bitrate in kbps (0 = highest) (ARCXP_VIDEO_MAX_BITRATE)")
-	f.IntVar(&maxHeight, "max-height", cfg.MaxHeight, "Prefer MP4 renditions at or below this height in pixels (0 = highest) (ARCXP_VIDEO_MAX_HEIGHT)")
+	f.StringVar(&rendition, "rendition", cfg.Rendition, "Rendition to archive: best (MP4 or HLS), mp4 (progressive only), or hls (ARCXP_VIDEO_RENDITION)")
+	f.IntVar(&maxBitrate, "max-bitrate", cfg.MaxBitrate, "Prefer renditions at or below this bitrate in kbps (0 = highest) (ARCXP_VIDEO_MAX_BITRATE)")
+	f.IntVar(&maxHeight, "max-height", cfg.MaxHeight, "Prefer renditions at or below this height in pixels (0 = highest) (ARCXP_VIDEO_MAX_HEIGHT)")
 	f.BoolVar(&noBackup, "no-backup", false, "Skip automatic pre-seed SQLite snapshot")
 	f.IntVar(&keepBackups, "keep-backups", cfg.KeepBackups, "Pre-seed snapshots to retain (0 = unlimited) (ARCXP_VIDEO_KEEP_BACKUPS)")
 	ssh.register(cmd)
@@ -179,6 +193,6 @@ Unless --no-backup is passed, a VACUUM INTO snapshot is saved in backups/ first.
 }
 
 func seedStatsLine(s store.SeedStats) string {
-	return fmt.Sprintf("videos_new=%d resolved=%d unresolved_new=%d no_mp4=%d companions_new=%d refs_new=%d",
-		s.VideosNew, s.VideosResolved, s.VideosUnresolve, s.VideosNoStream, s.CompanionsNew, s.RefsNew)
+	return fmt.Sprintf("videos_new=%d resolved=%d unresolved_new=%d no_stream=%d streams_mp4=%d streams_hls=%d companions_new=%d refs_new=%d",
+		s.VideosNew, s.VideosResolved, s.VideosUnresolve, s.VideosNoStream, s.StreamsMP4, s.StreamsHLS, s.CompanionsNew, s.RefsNew)
 }

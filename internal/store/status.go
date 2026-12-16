@@ -6,11 +6,12 @@ import (
 
 // StatusSummary is the aggregate progress dashboard.
 type StatusSummary struct {
-	SchemaVersion string          `json:"schema_version"`
-	Videos        VideoCounts     `json:"videos"`
-	Companions    []CompanionStat `json:"companions"`
-	Refs          []RefStat       `json:"refs"`
-	Sites         []SiteStatus    `json:"sites"`
+	SchemaVersion string           `json:"schema_version"`
+	Videos        VideoCounts      `json:"videos"`
+	StreamTypes   []StreamTypeStat `json:"stream_types"`
+	Companions    []CompanionStat  `json:"companions"`
+	Refs          []RefStat        `json:"refs"`
+	Sites         []SiteStatus     `json:"sites"`
 }
 
 // VideoCounts breaks down videos by status.
@@ -26,6 +27,19 @@ type VideoCounts struct {
 	DownloadedBytes        int64 `json:"downloaded_bytes"`
 	DeclaredBytes          int64 `json:"declared_bytes"`
 	DeclaredRemainingBytes int64 `json:"declared_remaining_bytes"`
+}
+
+// StreamTypeStat breaks down videos that have a stream URL by stream type (mp4 or hls).
+type StreamTypeStat struct {
+	StreamType      string `json:"stream_type"`
+	Total           int64  `json:"total"`
+	Pending         int64  `json:"pending"`
+	InProgress      int64  `json:"in_progress"`
+	Completed       int64  `json:"completed"`
+	FailedPermanent int64  `json:"failed_permanent"`
+	FailedTransient int64  `json:"failed_transient"`
+	DownloadedBytes int64  `json:"downloaded_bytes"`
+	DeclaredBytes   int64  `json:"declared_bytes"`
 }
 
 // CompanionStat counts companions by kind and status.
@@ -89,7 +103,35 @@ FROM videos v WHERE %s`, where), fa...)
 		return sum, fmt.Errorf("video status: %w", err)
 	}
 
+	typeWhere := joinWhere([]string{fc, `v.stream_url != ''`})
 	rows, err := s.db.Query(fmt.Sprintf(`
+SELECT CASE WHEN %s THEN 'hls' ELSE 'mp4' END AS kind, COUNT(*),
+       COALESCE(SUM(v.status = 'pending'), 0),
+       COALESCE(SUM(v.status = 'in_progress'), 0),
+       COALESCE(SUM(v.status = 'completed'), 0),
+       COALESCE(SUM(v.status = 'failed' AND v.permanent = 1), 0),
+       COALESCE(SUM(v.status = 'failed' AND v.permanent = 0), 0),
+       COALESCE(SUM(CASE WHEN v.status = 'completed' THEN COALESCE(v.file_size, 0) ELSE 0 END), 0),
+       COALESCE(SUM(COALESCE(v.declared_size, 0)), 0)
+FROM videos v WHERE %s
+GROUP BY kind ORDER BY kind`, hlsPredicate, typeWhere), fa...)
+	if err != nil {
+		return sum, fmt.Errorf("stream type status: %w", err)
+	}
+	for rows.Next() {
+		var ts StreamTypeStat
+		if err := rows.Scan(&ts.StreamType, &ts.Total, &ts.Pending, &ts.InProgress, &ts.Completed, &ts.FailedPermanent,
+			&ts.FailedTransient, &ts.DownloadedBytes, &ts.DeclaredBytes); err != nil {
+			rows.Close()
+			return sum, err
+		}
+		sum.StreamTypes = append(sum.StreamTypes, ts)
+	}
+	if err := rows.Close(); err != nil {
+		return sum, err
+	}
+
+	rows, err = s.db.Query(fmt.Sprintf(`
 SELECT c.kind, c.status, c.permanent, COUNT(*), COALESCE(SUM(COALESCE(c.file_size, 0)), 0)
 FROM companions c JOIN videos v ON v.remote_id = c.remote_id
 WHERE %s

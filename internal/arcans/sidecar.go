@@ -47,6 +47,7 @@ type SidecarFile struct {
 // SidecarStream records the selected Arc rendition.
 type SidecarStream struct {
 	URL          string `json:"url"`
+	Type         string `json:"type,omitempty"` // mp4 or hls
 	Width        int    `json:"width,omitempty"`
 	Height       int    `json:"height,omitempty"`
 	Bitrate      int    `json:"bitrate,omitempty"`

@@ -18,6 +18,7 @@ import (
 type FlatRow struct {
 	RemoteID         string           `json:"remote_id"`
 	StreamURL        string           `json:"stream_url"`
+	StreamType       string           `json:"stream_type"`
 	ThumbnailURL     string           `json:"thumbnail_url"`
 	Title            string           `json:"title"`
 	Description      string           `json:"description"`
@@ -248,8 +249,17 @@ func (b Builder) fromFlat(row FlatRow) (store.SeedVideo, bool) {
 		Modified:         row.RmtModified,
 	}
 	if u := strings.TrimSpace(row.StreamURL); u != "" {
-		v.HasStream = true
-		v.Stream = arcans.Stream{URL: u, Width: row.Width, Height: row.Height, Bitrate: row.Bitrate, Filesize: arcans.FlexInt(declared)}
+		s := arcans.Stream{URL: u, StreamType: row.StreamType, Width: row.Width, Height: row.Height, Bitrate: row.Bitrate, Filesize: arcans.FlexInt(declared)}
+		kind := arcans.StreamKind(s)
+		if kind == "" && strings.TrimSpace(row.StreamType) == "" {
+			kind = arcans.KindMP4 // flat rows are trusted: an extension-less URL is a progressive file
+		}
+		mode, _ := arcans.ParseRendition(b.Select.Rendition)
+		if kind != "" && (mode == arcans.RenditionBest || mode == kind) {
+			v.HasStream = true
+			v.Stream = s
+			v.StreamKind = kind
+		}
 	}
 	website := firstNonEmptyStr(row.SiteSlug, row.Website, row.CanonicalWebsite)
 	refType := strings.TrimSpace(row.RefType)

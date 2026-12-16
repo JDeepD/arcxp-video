@@ -152,9 +152,10 @@ func TestCLIEndToEndPipeline(t *testing.T) {
 	manifest := filepath.Join(e.workDir, "videos.ndjson")
 	writeManifest(t, manifest, srv.URL)
 
-	// Seed is idempotent.
-	e.mustRun("seed", "--manifest", manifest)
-	e.mustRun("seed", "--manifest", manifest, "--no-backup")
+	// Seed is idempotent. --rendition mp4 pins the v0.1.0 progressive-only path
+	// (the manifest also lists a higher-bitrate HLS stream).
+	e.mustRun("seed", "--manifest", manifest, "--rendition", "mp4")
+	e.mustRun("seed", "--manifest", manifest, "--no-backup", "--rendition", "mp4")
 
 	// Probe reports one live and one dead video.
 	probeOut := e.mustRun("probe", "--json", "--mark-dead")
@@ -293,7 +294,7 @@ func TestCLIVerifyRequeueHeals(t *testing.T) {
 	manifest := filepath.Join(e.workDir, "videos.ndjson")
 	writeManifest(t, manifest, srv.URL)
 
-	e.mustRun("seed", "--manifest", manifest)
+	e.mustRun("seed", "--manifest", manifest, "--rendition", "mp4")
 	e.mustRun("download")
 
 	videoPath := filepath.Join(e.workDir, "pool", vidA, vidA+".mp4")

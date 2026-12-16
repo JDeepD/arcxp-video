@@ -1,7 +1,7 @@
 // Package arcans parses Arc XP Video Center ANS payloads: canonical video
-// documents, inline story video embeds, progressive MP4 stream selection,
-// subtitle tracks (tolerating both [] and {"urls": [...]}), companion file
-// naming, and the per-video metadata sidecar.
+// documents, inline story video embeds, rendition selection (progressive MP4
+// and HLS), subtitle tracks (tolerating both [] and {"urls": [...]}), companion
+// file naming, and the per-video metadata sidecar.
 package arcans
 
 import (
@@ -157,7 +157,8 @@ type Video struct {
 	CanonicalWebsite string
 	CanonicalURL     string
 	Streams          []Stream
-	Stream           Stream // selected progressive MP4 (zero value if none)
+	Stream           Stream // selected rendition (zero value if none)
+	StreamKind       string // KindMP4 or KindHLS when HasStream
 	HasStream        bool
 	ThumbnailURL     string
 	Subtitles        []SubtitleTrack
@@ -167,13 +168,15 @@ type Video struct {
 	Raw              json.RawMessage
 }
 
-// SelectOptions caps progressive MP4 selection (0 = no cap).
+// SelectOptions controls rendition selection: which stream kinds qualify
+// (Rendition: best, mp4, or hls; "" = best) and optional caps (0 = no cap).
 type SelectOptions struct {
+	Rendition  string
 	MaxBitrate int // kbps as reported in streams[].bitrate
 	MaxHeight  int // pixels
 }
 
-// ParseVideo decodes one Arc Video ANS document and selects its progressive MP4.
+// ParseVideo decodes one Arc Video ANS document and selects its rendition.
 func ParseVideo(raw []byte, sel SelectOptions) (*Video, error) {
 	var a ANS
 	if err := json.Unmarshal(raw, &a); err != nil {
@@ -219,8 +222,9 @@ func FromANS(a ANS, sel SelectOptions) *Video {
 		t.URL = strings.TrimSpace(t.URL)
 		v.Subtitles = append(v.Subtitles, t)
 	}
-	if s, ok := SelectProgressiveMP4(a.Streams, sel); ok {
+	if s, kind, ok := SelectStream(a.Streams, sel); ok {
 		v.Stream = s
+		v.StreamKind = kind
 		v.HasStream = true
 	}
 	return v

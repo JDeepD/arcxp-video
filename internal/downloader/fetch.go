@@ -30,6 +30,7 @@ type fetchOutcome struct {
 	resumed     bool
 	permanent   bool
 	rateLimited bool
+	hls         bool // remuxed from HLS: no origin ETag applies
 	err         error
 }
 

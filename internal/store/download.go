@@ -41,6 +41,7 @@ type VideoMeta struct {
 type DownloadJob struct {
 	RemoteID     string
 	StreamURL    string
+	StreamType   string // mp4 or hls
 	PoolRel      string
 	PrevStatus   string
 	CreatedAt    string
@@ -130,7 +131,7 @@ func (s *Store) RequeueInProgress() (int64, error) {
 	return n, nil
 }
 
-const videoJobCols = `v.remote_id, v.stream_url, v.pool_rel, v.status, v.created_at, v.attempts,
+const videoJobCols = `v.remote_id, v.stream_url, v.stream_type, v.pool_rel, v.status, v.created_at, v.attempts,
        COALESCE(v.declared_size, 0), COALESCE(v.file_size, 0), COALESCE(v.etag, ''),
        COALESCE(v.sha256, ''), COALESCE(v.md5, ''), COALESCE(v.mime_type, ''),
        COALESCE(v.video_type, ''), COALESCE(v.title, ''), COALESCE(v.description, ''),
@@ -141,7 +142,7 @@ const videoJobCols = `v.remote_id, v.stream_url, v.pool_rel, v.status, v.created
 
 func scanVideoJob(scan func(...any) error) (DownloadJob, error) {
 	var j DownloadJob
-	err := scan(&j.RemoteID, &j.StreamURL, &j.PoolRel, &j.PrevStatus, &j.CreatedAt, &j.Attempts,
+	err := scan(&j.RemoteID, &j.StreamURL, &j.StreamType, &j.PoolRel, &j.PrevStatus, &j.CreatedAt, &j.Attempts,
 		&j.DeclaredSize, &j.FileSize, &j.ETag, &j.SHA256, &j.MD5, &j.MimeType,
 		&j.Meta.VideoType, &j.Meta.Title, &j.Meta.Description, &j.Meta.DurationMS,
 		&j.Meta.CanonicalWebsite, &j.Meta.CanonicalURL, &j.Meta.StreamWidth, &j.Meta.StreamHeight,
@@ -149,8 +150,40 @@ func scanVideoJob(scan func(...any) error) (DownloadJob, error) {
 	return j, err
 }
 
+// IsHLS reports whether the claimed video is an HLS stream.
+func (j DownloadJob) IsHLS() bool { return IsHLS(j.StreamType, j.StreamURL) }
+
 // buildClaimQuery returns the SELECT for the next claim batch.
 func buildClaimQuery(opts ClaimOptions, cursor Cursor, limit int) (string, []any) {
+	where, args := buildClaimWhere(opts, cursor)
+	q := fmt.Sprintf(`
+SELECT %s
+FROM videos v
+WHERE %s
+ORDER BY v.created_at ASC, v.remote_id ASC
+LIMIT ?`, videoJobCols, joinWhere(where))
+	args = append(args, limit)
+	return q, args
+}
+
+// hlsPredicate matches HLS rows (stream_type 'hls' or an .m3u8 stream URL).
+const hlsPredicate = `(v.stream_type = 'hls' OR lower(v.stream_url) LIKE '%.m3u8' OR lower(v.stream_url) LIKE '%.m3u8?%' OR lower(v.stream_url) LIKE '%.m3u8#%')`
+
+// CountClaimableHLS counts HLS videos a non-companions download run under opts
+// would claim (used to require ffmpeg before any work starts).
+func (s *Store) CountClaimableHLS(opts ClaimOptions) (int64, error) {
+	opts.CompanionsOnly = false
+	where, args := buildClaimWhere(opts, Cursor{})
+	where = append(where, hlsPredicate)
+	var n int64
+	if err := s.db.QueryRow(fmt.Sprintf(`SELECT COUNT(*) FROM videos v WHERE %s`, joinWhere(where)), args...).Scan(&n); err != nil {
+		return 0, fmt.Errorf("count claimable HLS videos: %w", err)
+	}
+	return n, nil
+}
+
+// buildClaimWhere returns the WHERE predicates and args selecting claimable videos.
+func buildClaimWhere(opts ClaimOptions, cursor Cursor) ([]string, []any) {
 	var where []string
 	var args []any
 
@@ -211,14 +244,7 @@ func buildClaimQuery(opts ClaimOptions, cursor Cursor, limit int) (string, []any
 		where = append(where, c)
 		args = append(args, a...)
 	}
-	q := fmt.Sprintf(`
-SELECT %s
-FROM videos v
-WHERE %s
-ORDER BY v.created_at ASC, v.remote_id ASC
-LIMIT ?`, videoJobCols, joinWhere(where))
-	args = append(args, limit)
-	return q, args
+	return where, args
 }
 
 // ClaimDownloadBatch claims the next batch of videos in (created_at, remote_id)
@@ -361,6 +387,7 @@ type DownloadResult struct {
 	MD5           string
 	ErrMsg        string
 	IncAttempt    bool
+	ClearETag     bool // HLS remux output has no origin ETag: drop any stale one
 	RestoreStatus bool // only restore status + updated_at
 	Companions    []CompanionResult
 }
@@ -399,7 +426,7 @@ SET status = 'completed',
     http_status = COALESCE(NULLIF(?, 0), http_status),
     file_size = ?,
     mime_type = COALESCE(NULLIF(?, ''), mime_type),
-    etag = COALESCE(NULLIF(?, ''), etag),
+    etag = CASE WHEN ? = 1 THEN NULL ELSE COALESCE(NULLIF(?, ''), etag) END,
     sha256 = COALESCE(NULLIF(?, ''), sha256),
     md5 = COALESCE(NULLIF(?, ''), md5),
     error = NULL,
@@ -478,8 +505,8 @@ WHERE id = ?`)
 					return fmt.Errorf("restore %s %s: %w", st, r.RemoteID, err)
 				}
 			case r.Status == StatusCompleted:
-				if _, err := stmtCompleted.Exec(boolInt(r.IncAttempt), r.HTTPStatus, r.FileSize, r.MimeType, r.ETag,
-					r.SHA256, r.MD5, now, now, r.RemoteID); err != nil {
+				if _, err := stmtCompleted.Exec(boolInt(r.IncAttempt), r.HTTPStatus, r.FileSize, r.MimeType,
+					boolInt(r.ClearETag), r.ETag, r.SHA256, r.MD5, now, now, r.RemoteID); err != nil {
 					return fmt.Errorf("update completed %s: %w", r.RemoteID, err)
 				}
 			default:
@@ -510,6 +537,7 @@ WHERE id = ?`)
 type ProbeTarget struct {
 	RemoteID     string
 	StreamURL    string
+	StreamType   string
 	Status       string
 	DeclaredSize int64
 	CreatedAt    string
@@ -536,7 +564,7 @@ func (s *Store) ListProbeTargets(f Filter, all bool, cursor Cursor, limit int) (
 	}
 	args = append(args, limit)
 	rows, err := s.db.Query(fmt.Sprintf(`
-SELECT v.remote_id, v.stream_url, v.status, COALESCE(v.declared_size, 0), v.created_at
+SELECT v.remote_id, v.stream_url, v.stream_type, v.status, COALESCE(v.declared_size, 0), v.created_at
 FROM videos v WHERE %s
 ORDER BY v.created_at ASC, v.remote_id ASC LIMIT ?`, joinWhere(where)), args...)
 	if err != nil {
@@ -546,13 +574,16 @@ ORDER BY v.created_at ASC, v.remote_id ASC LIMIT ?`, joinWhere(where)), args...)
 	var out []ProbeTarget
 	for rows.Next() {
 		var p ProbeTarget
-		if err := rows.Scan(&p.RemoteID, &p.StreamURL, &p.Status, &p.DeclaredSize, &p.CreatedAt); err != nil {
+		if err := rows.Scan(&p.RemoteID, &p.StreamURL, &p.StreamType, &p.Status, &p.DeclaredSize, &p.CreatedAt); err != nil {
 			return nil, err
 		}
 		out = append(out, p)
 	}
 	return out, rows.Err()
 }
+
+// IsHLS reports whether the probe target is an HLS stream.
+func (p ProbeTarget) IsHLS() bool { return IsHLS(p.StreamType, p.StreamURL) }
 
 // DeadVideo is a permanent failure discovered by probe.
 type DeadVideo struct {

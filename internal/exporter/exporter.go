@@ -89,6 +89,7 @@ type FileRef struct {
 // StreamSpec is the selected Arc rendition.
 type StreamSpec struct {
 	URL          string `json:"url,omitempty"`
+	Type         string `json:"type,omitempty"` // mp4 or hls
 	Width        int    `json:"width,omitempty"`
 	Height       int    `json:"height,omitempty"`
 	Bitrate      int    `json:"bitrate,omitempty"`
@@ -301,6 +302,12 @@ func buildRecord(v store.ExportVideo, pool string, includeRefs bool) Record {
 			Bitrate: v.StreamBitrate, DeclaredSize: v.DeclaredSize},
 		Created: v.RmtCreated, Published: v.RmtPublished, Modified: v.RmtModified, DownloadedAt: v.DownloadedAt,
 	}
+	if v.StreamURL != "" {
+		rec.Stream.Type = store.StreamTypeMP4
+		if store.IsHLS(v.StreamType, v.StreamURL) {
+			rec.Stream.Type = store.StreamTypeHLS
+		}
+	}
 	for _, c := range v.Companions {
 		f := FileRef{Path: poolPath(pool, c.PoolRel), PoolRel: c.PoolRel, Status: c.Status, URL: c.URL, Lang: c.Lang,
 			Size: c.FileSize, SHA256: c.SHA256, MD5: c.MD5, MimeType: c.MimeType}
@@ -334,7 +341,7 @@ var csvHeader = []string{
 	"canonical_website", "canonical_url", "video_path", "file_size", "sha256", "md5", "etag", "mime_type",
 	"stream_url", "stream_width", "stream_height", "stream_bitrate", "declared_size",
 	"thumbnail_path", "subtitle_paths", "subtitle_langs", "metadata_path", "sites", "ref_count",
-	"created", "published", "modified", "downloaded_at",
+	"created", "published", "modified", "downloaded_at", "stream_type",
 }
 
 func csvRow(r Record) []string {
@@ -357,5 +364,6 @@ func csvRow(r Record) []string {
 		r.Stream.URL, strconv.Itoa(r.Stream.Width), strconv.Itoa(r.Stream.Height), strconv.Itoa(r.Stream.Bitrate),
 		strconv.FormatInt(r.Stream.DeclaredSize, 10), thumb, strings.Join(subPaths, ";"), strings.Join(subLangs, ";"),
 		meta, strings.Join(r.Sites, ";"), strconv.Itoa(r.RefCount), r.Created, r.Published, r.Modified, r.DownloadedAt,
+		r.Stream.Type,
 	}
 }

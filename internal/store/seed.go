@@ -16,6 +16,7 @@ type SeedVideo struct {
 	CanonicalWebsite string
 	CanonicalURL     string
 	StreamURL        string
+	StreamType       string // mp4 (default) or hls
 	StreamWidth      int
 	StreamHeight     int
 	StreamBitrate    int
@@ -32,7 +33,7 @@ type SeedVideo struct {
 	Canonical bool
 	// Unresolved marks a bare story reference with no stream URL yet.
 	Unresolved bool
-	// NoStreamReason, when set on a canonical document without a progressive MP4,
+	// NoStreamReason, when set on a canonical document without a matching rendition,
 	// records the video as a permanent failure instead of leaving it unresolved.
 	NoStreamReason string
 
@@ -65,6 +66,8 @@ type SeedStats struct {
 	VideosResolved  int
 	VideosUnresolve int
 	VideosNoStream  int
+	StreamsMP4      int // seeded rows carrying a progressive MP4 stream
+	StreamsHLS      int // seeded rows carrying an HLS stream
 	CompanionsNew   int
 	RefsNew         int
 }
@@ -76,8 +79,46 @@ func (s *SeedStats) Add(o SeedStats) {
 	s.VideosResolved += o.VideosResolved
 	s.VideosUnresolve += o.VideosUnresolve
 	s.VideosNoStream += o.VideosNoStream
+	s.StreamsMP4 += o.StreamsMP4
+	s.StreamsHLS += o.StreamsHLS
 	s.CompanionsNew += o.CompanionsNew
 	s.RefsNew += o.RefsNew
+}
+
+// Stream types recorded in videos.stream_type.
+const (
+	StreamTypeMP4 = "mp4"
+	StreamTypeHLS = "hls"
+)
+
+// NormalizeStreamType returns "hls" for an explicit HLS type or an .m3u8 URL,
+// otherwise "mp4" (the v1 default).
+func NormalizeStreamType(streamType, streamURL string) string {
+	switch strings.ToLower(strings.TrimSpace(streamType)) {
+	case "hls", "ts", "m3u8":
+		return StreamTypeHLS
+	case "mp4":
+		return StreamTypeMP4
+	}
+	if IsHLSURL(streamURL) {
+		return StreamTypeHLS
+	}
+	return StreamTypeMP4
+}
+
+// IsHLSURL reports whether a URL's path ends in .m3u8.
+func IsHLSURL(raw string) bool {
+	p := strings.TrimSpace(raw)
+	if i := strings.IndexAny(p, "?#"); i >= 0 {
+		p = p[:i]
+	}
+	return strings.HasSuffix(strings.ToLower(p), ".m3u8")
+}
+
+// IsHLS reports whether a stored row is an HLS stream: stream_type "hls" or
+// an .m3u8 stream URL (whatever stream_type says).
+func IsHLS(streamType, streamURL string) bool {
+	return NormalizeStreamType(streamType, "") == StreamTypeHLS || IsHLSURL(streamURL)
 }
 
 // Shared SQL predicates for the video upsert (?21 = canonical flag).
@@ -102,8 +143,8 @@ var videoUpsertSQL = `
 INSERT INTO videos (
     remote_id, video_type, title, description, duration_ms, canonical_website, canonical_url,
     stream_url, stream_width, stream_height, stream_bitrate, declared_size, pool_rel, status,
-    raw_metadata, rmt_created, rmt_published, rmt_modified, created_at, updated_at, permanent, error
-) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?22, ?23)
+    raw_metadata, rmt_created, rmt_published, rmt_modified, created_at, updated_at, permanent, error, stream_type
+) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?22, ?23, ?24)
 ON CONFLICT(remote_id) DO UPDATE SET
     ` + strings.Join([]string{
 	seedMetaCol("video_type"),
@@ -126,6 +167,7 @@ ON CONFLICT(remote_id) DO UPDATE SET
 	seedStreamCol("stream_height"),
 	seedStreamCol("stream_bitrate"),
 	seedStreamCol("declared_size"),
+	seedStreamCol("stream_type"),
 	seedStreamCol("stream_url"),
 	`pool_rel = CASE WHEN videos.status IN ('pending', 'failed', 'unresolved') AND excluded.pool_rel != '' THEN excluded.pool_rel ELSE videos.pool_rel END`,
 	`rmt_created = COALESCE(NULLIF(videos.rmt_created, ''), excluded.rmt_created)`,
@@ -257,15 +299,25 @@ ON CONFLICT(remote_id, site_slug, ref_type, source_post_id, source_remote_id) DO
 			noStreamErr = strings.TrimSpace(it.NoStreamReason)
 		}
 
+		streamType := NormalizeStreamType(it.StreamType, streamURL)
+
 		if _, err := videoStmt.Exec(
 			it.RemoteID, nullIfEmpty(it.VideoType), nullIfEmpty(it.Title), nullIfEmpty(it.Description),
 			nullIfZero(it.DurationMS), nullIfEmpty(strings.ToLower(it.CanonicalWebsite)), nullIfEmpty(it.CanonicalURL),
 			streamURL, nullIfZero(it.StreamWidth), nullIfZero(it.StreamHeight), nullIfZero(it.StreamBitrate),
 			nullIfZero(it.DeclaredSize), it.PoolRel, status,
 			nullIfEmpty(it.RawMetadata), nullIfEmpty(it.RmtCreated), nullIfEmpty(it.RmtPublished), nullIfEmpty(it.RmtModified),
-			now, now, canonical, noStream, noStreamErr,
+			now, now, canonical, noStream, noStreamErr, streamType,
 		); err != nil {
 			return stats, fmt.Errorf("upsert video %s: %w", it.RemoteID, err)
+		}
+
+		if streamURL != "" {
+			if streamType == StreamTypeHLS {
+				stats.StreamsHLS++
+			} else {
+				stats.StreamsMP4++
+			}
 		}
 
 		switch {

@@ -99,8 +99,9 @@ func TestManifestVideoStoryAndFlatRows(t *testing.T) {
 	}
 	m := byID(got)
 
+	// Default rendition (best): the 2000 kbps HLS stream beats the 1600 kbps MP4.
 	canon := m[videoID][0]
-	if !canon.Canonical || canon.StreamURL != "https://cdn/v/file_960x540-1600-v4.mp4" || canon.StreamBitrate != 1600 || canon.DeclaredSize != 22439590 {
+	if !canon.Canonical || canon.StreamURL != "https://cdn/v/file_1280x720-2000-v4.m3u8" || canon.StreamType != "hls" || canon.StreamBitrate != 2000 {
 		t.Fatalf("canonical video: %+v", canon)
 	}
 	if canon.DurationMS != 102000 || canon.Title != "Titular" {
@@ -137,7 +138,7 @@ func TestManifestVideoStoryAndFlatRows(t *testing.T) {
 	}
 
 	flat := m["FLATFLATFLATFLATFLATFLAT01"][0]
-	if flat.StreamURL != "https://cdn/v/flat.mp4" || flat.RmtModified != "2026-01-10T08:00:00Z" {
+	if flat.StreamURL != "https://cdn/v/flat.mp4" || flat.StreamType != "mp4" || flat.RmtModified != "2026-01-10T08:00:00Z" {
 		t.Fatalf("flat row: %+v", flat)
 	}
 	if len(flat.Refs) != 1 || flat.Refs[0].BlogID != 3 {
@@ -187,12 +188,59 @@ func TestManifestSiteFilterAndGzip(t *testing.T) {
 	}
 }
 
+func TestManifestRenditionMP4Mode(t *testing.T) {
+	line := strings.ReplaceAll(videoANS, "\n", "")
+	got, _ := collect(t, ManifestOptions{
+		Path: "-", Stdin: strings.NewReader(line + "\n"),
+		Builder: Builder{Registry: multiSite(t), Select: arcans.SelectOptions{Rendition: arcans.RenditionMP4}},
+	})
+	if len(got) != 1 || got[0].StreamURL != "https://cdn/v/file_960x540-1600-v4.mp4" || got[0].StreamType != "mp4" ||
+		got[0].StreamBitrate != 1600 || got[0].DeclaredSize != 22439590 {
+		t.Fatalf("mp4 mode should keep v0.1.0 selection: %+v", got)
+	}
+}
+
+func TestManifestNoMatchingRendition(t *testing.T) {
+	hlsOnly := `{"_id":"HLSHLSHLSHLSHLSHLSHLSHLS01","type":"video","canonical_website":"mwn","streams":[{"stream_type":"ts","url":"https://cdn/a.m3u8","filesize":1234}]}`
+	mp4Only := `{"_id":"MP4MP4MP4MP4MP4MP4MP4MP401","type":"video","canonical_website":"mwn","streams":[{"stream_type":"mp4","url":"https://cdn/a.mp4"}]}`
+	dashOnly := `{"_id":"DASHDASHDASHDASHDASHDASH01","type":"video","canonical_website":"mwn","streams":[{"stream_type":"dash","url":"https://cdn/a.mpd"}]}`
+	flatHLS := `{"remote_id":"FLATHLSFLATHLSFLATHLSFL01","stream_url":"https://cdn/f.m3u8","site_slug":"mwn"}`
+	input := strings.Join([]string{hlsOnly, mp4Only, dashOnly, flatHLS}, "\n") + "\n"
+	run := func(mode string) map[string]store.SeedVideo {
+		got, _ := collect(t, ManifestOptions{Path: "-", Stdin: strings.NewReader(input),
+			Builder: Builder{Registry: singleSite(t), Select: arcans.SelectOptions{Rendition: mode}}})
+		out := map[string]store.SeedVideo{}
+		for _, it := range got {
+			out[it.RemoteID] = it
+		}
+		return out
+	}
+	best := run(arcans.RenditionBest)
+	if h := best["HLSHLSHLSHLSHLSHLSHLSHLS01"]; h.StreamType != "hls" || h.StreamURL != "https://cdn/a.m3u8" || h.DeclaredSize != 1234 {
+		t.Fatalf("best HLS-only: %+v", h)
+	}
+	if d := best["DASHDASHDASHDASHDASHDASH01"]; d.StreamURL != "" || d.NoStreamReason != NoMatchingStream {
+		t.Fatalf("best DASH-only: %+v", d)
+	}
+	if f := best["FLATHLSFLATHLSFLATHLSFL01"]; f.StreamType != "hls" {
+		t.Fatalf("flat .m3u8 row: %+v", f)
+	}
+	hls := run(arcans.RenditionHLS)
+	if mp := hls["MP4MP4MP4MP4MP4MP4MP4MP401"]; mp.StreamURL != "" || mp.NoStreamReason != NoHLSStream {
+		t.Fatalf("hls mode with MP4-only: %+v", mp)
+	}
+	mp4 := run(arcans.RenditionMP4)
+	if f := mp4["FLATHLSFLATHLSFLATHLSFL01"]; f.StreamURL != "" || f.NoStreamReason != NoProgressiveMP4 {
+		t.Fatalf("mp4 mode with flat .m3u8 row: %+v", f)
+	}
+}
+
 func TestManifestNoMP4AndUnsafeIDs(t *testing.T) {
 	hlsOnly := `{"_id":"HLSHLSHLSHLSHLSHLSHLSHLS01","type":"video","canonical_website":"mwn","streams":[{"stream_type":"ts","url":"https://cdn/a.m3u8"}]}`
 	unsafe := `{"remote_id":"../../etc/passwd","stream_url":"https://cdn/x.mp4"}`
 	got, sum := collect(t, ManifestOptions{
 		Path: "-", Stdin: strings.NewReader(hlsOnly + "\n" + unsafe + "\n"),
-		Builder: Builder{Registry: singleSite(t)},
+		Builder: Builder{Registry: singleSite(t), Select: arcans.SelectOptions{Rendition: arcans.RenditionMP4}},
 	})
 	if len(got) != 1 || got[0].NoStreamReason != NoProgressiveMP4 || got[0].StreamURL != "" {
 		t.Fatalf("HLS-only video should be recorded without a stream: %+v", got)

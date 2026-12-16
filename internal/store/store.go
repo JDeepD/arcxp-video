@@ -15,7 +15,7 @@ import (
 )
 
 // SchemaVersion identifies the SQLite schema revision persisted in the meta table.
-const SchemaVersion = "1"
+const SchemaVersion = "2"
 
 // Video and companion download lifecycle statuses.
 const (
@@ -171,6 +171,7 @@ CREATE TABLE IF NOT EXISTS videos (
     canonical_website TEXT,
     canonical_url     TEXT,
     stream_url        TEXT    NOT NULL DEFAULT '',
+    stream_type       TEXT    NOT NULL DEFAULT 'mp4',
     stream_width      INTEGER,
     stream_height     INTEGER,
     stream_bitrate    INTEGER,
@@ -251,10 +252,64 @@ CREATE TABLE IF NOT EXISTS meta (
 	if _, err := s.db.Exec(schema); err != nil {
 		return fmt.Errorf("apply sqlite schema: %w", err)
 	}
+	added, err := s.ensureColumns("videos", []columnDef{
+		{name: "stream_type", ddl: `stream_type TEXT NOT NULL DEFAULT 'mp4'`},
+	})
+	if err != nil {
+		return err
+	}
+	if added["stream_type"] {
+		// v1 only seeded progressive MP4, but flat manifest rows could carry any URL.
+		if _, err := s.db.Exec(`UPDATE videos SET stream_type = 'hls' WHERE lower(stream_url) LIKE '%.m3u8%'`); err != nil {
+			return fmt.Errorf("backfill stream_type: %w", err)
+		}
+	}
 	if err := s.SetMeta("schema_version", SchemaVersion); err != nil {
 		return fmt.Errorf("record schema version: %w", err)
 	}
 	return nil
+}
+
+type columnDef struct {
+	name string
+	ddl  string // column definition for ALTER TABLE ... ADD COLUMN
+}
+
+// ensureColumns adds any missing columns to an existing table (CREATE TABLE IF
+// NOT EXISTS never alters older databases) and reports which ones it added.
+// ADD COLUMN with a constant default keeps every existing row and value.
+func (s *Store) ensureColumns(table string, cols []columnDef) (map[string]bool, error) {
+	rows, err := s.db.Query(fmt.Sprintf(`PRAGMA table_info(%s)`, table))
+	if err != nil {
+		return nil, fmt.Errorf("inspect %s columns: %w", table, err)
+	}
+	have := map[string]bool{}
+	for rows.Next() {
+		var (
+			cid, notNull, pk int
+			name, typ        string
+			dflt             sql.NullString
+		)
+		if err := rows.Scan(&cid, &name, &typ, &notNull, &dflt, &pk); err != nil {
+			rows.Close()
+			return nil, fmt.Errorf("inspect %s columns: %w", table, err)
+		}
+		have[strings.ToLower(name)] = true
+	}
+	if err := rows.Close(); err != nil {
+		return nil, err
+	}
+	added := map[string]bool{}
+	for _, c := range cols {
+		if have[strings.ToLower(c.name)] {
+			continue
+		}
+		if _, err := s.db.Exec(fmt.Sprintf(`ALTER TABLE %s ADD COLUMN %s`, table, c.ddl)); err != nil {
+			return nil, fmt.Errorf("add column %s.%s: %w", table, c.name, err)
+		}
+		added[c.name] = true
+	}
+	return added, nil
 }
 
 // GetMeta returns the stored value for key in the meta table (or "" if absent).

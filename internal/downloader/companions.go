@@ -187,7 +187,7 @@ func BuildSidecar(job store.DownloadJob, comps map[int64]store.CompanionJob, gen
 			Size: job.FileSize, SHA256: job.SHA256, MD5: job.MD5, MimeType: job.MimeType,
 		},
 		Stream: arcans.SidecarStream{
-			URL: job.StreamURL, Width: job.Meta.StreamWidth, Height: job.Meta.StreamHeight,
+			URL: job.StreamURL, Type: sidecarStreamType(job), Width: job.Meta.StreamWidth, Height: job.Meta.StreamHeight,
 			Bitrate: job.Meta.StreamBitrate, DeclaredSize: job.DeclaredSize,
 		},
 		GeneratedAt: time.Now().UTC().Format(time.RFC3339),
@@ -271,4 +271,11 @@ func writeFileAtomic(dest string, data []byte) error {
 		return fmt.Errorf("rename sidecar: %w", err)
 	}
 	return nil
+}
+
+func sidecarStreamType(job store.DownloadJob) string {
+	if job.IsHLS() {
+		return store.StreamTypeHLS
+	}
+	return store.StreamTypeMP4
 }

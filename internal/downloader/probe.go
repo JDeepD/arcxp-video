@@ -45,25 +45,32 @@ type ProbeOptions struct {
 
 // ProbeStats summarizes a probe run.
 type ProbeStats struct {
-	Checked         int64            `json:"checked"`
-	Live            int64            `json:"live"`
-	LiveBytes       int64            `json:"live_bytes"`
-	LiveUnknownSize int64            `json:"live_unknown_size"`
-	DeclaredBytes   int64            `json:"declared_bytes"`
-	Dead            int64            `json:"dead"`
-	Transient       int64            `json:"transient"`
-	ByStatus        map[string]int64 `json:"by_status"`
-	MarkedDead      int64            `json:"marked_dead"`
-	Elapsed         time.Duration    `json:"elapsed_ns"`
-	ElapsedHuman    string           `json:"elapsed"`
+	Checked         int64 `json:"checked"`
+	Live            int64 `json:"live"`
+	LiveBytes       int64 `json:"live_bytes"`
+	LiveUnknownSize int64 `json:"live_unknown_size"`
+	DeclaredBytes   int64 `json:"declared_bytes"`
+	// HLSLive counts live HLS videos; their LiveBytes come from declared_size
+	// (a HEAD on the .m3u8 only sizes the playlist text, not the video).
+	HLSLive              int64            `json:"hls_live"`
+	HLSLiveDeclaredBytes int64            `json:"hls_live_declared_bytes"`
+	HLSLiveUnknownSize   int64            `json:"hls_live_unknown_size"`
+	Dead                 int64            `json:"dead"`
+	Transient            int64            `json:"transient"`
+	ByStatus             map[string]int64 `json:"by_status"`
+	MarkedDead           int64            `json:"marked_dead"`
+	Elapsed              time.Duration    `json:"elapsed_ns"`
+	ElapsedHuman         string           `json:"elapsed"`
 }
 
 // ProbeResult is one probed video.
 type ProbeResult struct {
 	RemoteID      string
 	URL           string
+	StreamType    string // mp4 or hls
 	HTTPStatus    int
-	ContentLength int64
+	ContentLength int64  // video bytes: Content-Length (MP4) or declared_size (HLS); -1 = unknown
+	SizeSource    string // content_length, declared, or unknown
 	Class         string
 	Error         string
 }
@@ -117,11 +124,12 @@ func Probe(ctx context.Context, st *store.Store, opts ProbeOptions) (ProbeStats,
 		}
 		reportFile = f
 		report = csv.NewWriter(f)
-		_ = report.Write([]string{"remote_id", "url", "http_status", "content_length", "class", "error"})
+		_ = report.Write([]string{"remote_id", "url", "http_status", "content_length", "class", "error", "stream_type", "size_source"})
 	}
 
 	var (
 		checked, live, liveBytes, liveUnknown, dead, transient, declared atomic.Int64
+		hlsLive, hlsLiveBytes, hlsLiveUnknown                            atomic.Int64
 		mu                                                               sync.Mutex
 		byStatus                                                         = map[string]int64{}
 		deadItems                                                        []store.DeadVideo
@@ -136,7 +144,8 @@ func Probe(ctx context.Context, st *store.Store, opts ProbeOptions) (ProbeStats,
 		el := time.Since(started)
 		return ProbeStats{
 			Checked: checked.Load(), Live: live.Load(), LiveBytes: liveBytes.Load(), LiveUnknownSize: liveUnknown.Load(),
-			DeclaredBytes: declared.Load(), Dead: dead.Load(), Transient: transient.Load(), ByStatus: bs,
+			DeclaredBytes: declared.Load(), HLSLive: hlsLive.Load(), HLSLiveDeclaredBytes: hlsLiveBytes.Load(),
+			HLSLiveUnknownSize: hlsLiveUnknown.Load(), Dead: dead.Load(), Transient: transient.Load(), ByStatus: bs,
 			Elapsed: el, ElapsedHuman: el.Round(time.Millisecond).String(),
 		}
 	}
@@ -182,6 +191,14 @@ func Probe(ctx context.Context, st *store.Store, opts ProbeOptions) (ProbeStats,
 				} else {
 					liveUnknown.Add(1)
 				}
+				if r.StreamType == store.StreamTypeHLS {
+					hlsLive.Add(1)
+					if r.ContentLength >= 0 {
+						hlsLiveBytes.Add(r.ContentLength)
+					} else {
+						hlsLiveUnknown.Add(1)
+					}
+				}
 			case ProbeDead:
 				dead.Add(1)
 				deadItems = append(deadItems, store.DeadVideo{RemoteID: r.RemoteID, HTTPStatus: r.HTTPStatus,
@@ -191,7 +208,7 @@ func Probe(ctx context.Context, st *store.Store, opts ProbeOptions) (ProbeStats,
 			}
 			if report != nil && reportErr == nil {
 				reportErr = report.Write([]string{r.RemoteID, r.URL, strconv.Itoa(r.HTTPStatus),
-					strconv.FormatInt(r.ContentLength, 10), r.Class, r.Error})
+					strconv.FormatInt(r.ContentLength, 10), r.Class, r.Error, r.StreamType, r.SizeSource})
 			}
 		}
 		collectDone <- reportErr
@@ -284,14 +301,30 @@ produce:
 	return stats, ctx.Err()
 }
 
+// probeOne checks one video. For HLS the request only proves the playlist is
+// live (200 vs 403/404/410); its Content-Length is the playlist text, so the
+// video size falls back to declared_size from streams[].filesize.
 func probeOne(ctx context.Context, client *http.Client, opts ProbeOptions, t store.ProbeTarget) ProbeResult {
-	r := ProbeResult{RemoteID: t.RemoteID, URL: t.StreamURL, ContentLength: -1}
+	r := ProbeResult{RemoteID: t.RemoteID, URL: t.StreamURL, StreamType: store.StreamTypeMP4, ContentLength: -1}
+	hls := t.IsHLS()
+	if hls {
+		r.StreamType = store.StreamTypeHLS
+	}
 	status, length, err := probeRequest(ctx, client, opts, http.MethodHead, t.StreamURL)
 	if err == nil && (status == http.StatusMethodNotAllowed || status == http.StatusNotImplemented) {
 		status, length, err = probeRequest(ctx, client, opts, http.MethodGet, t.StreamURL)
 	}
 	r.HTTPStatus = status
-	r.ContentLength = length
+	switch {
+	case hls && t.DeclaredSize > 0:
+		r.ContentLength, r.SizeSource = t.DeclaredSize, "declared"
+	case hls:
+		r.ContentLength, r.SizeSource = -1, "unknown"
+	case length >= 0:
+		r.ContentLength, r.SizeSource = length, "content_length"
+	default:
+		r.ContentLength, r.SizeSource = -1, "unknown"
+	}
 	switch {
 	case err != nil:
 		r.Class, r.Error = ProbeTransient, err.Error()

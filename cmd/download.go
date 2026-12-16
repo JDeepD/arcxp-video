@@ -29,6 +29,7 @@ func init() {
 		skipSubs       bool
 		skipMeta       bool
 		companionsOnly bool
+		ffmpegPath     string
 	)
 
 	cmd := &cobra.Command{
@@ -42,7 +43,13 @@ sidecar. A second pass catches up companions of already-completed videos.
   - Streaming SHA-256 + MD5; Content-Length/Content-Range verified before atomic rename.
   - 403/404/410 are permanent failures (never retried unless --retry-permanent).
   - 429/503 trigger a shared Retry-After backoff (no attempt consumed).
-  - --min-free-gb stops the run before the pool filesystem fills up.`,
+  - --min-free-gb stops the run before the pool filesystem fills up.
+
+HLS (.m3u8) videos (seeded with --rendition best or hls) are fetched segment by
+segment into ONE <uuid>.mp4.ts.part plus a tiny <uuid>.mp4.hls.json checkpoint
+(resumable at the next segment), then remuxed losslessly with
+"ffmpeg -c copy" (no re-encoding) into <uuid>.mp4. ffmpeg is required only when
+HLS videos are queued: the run fails fast if --ffmpeg cannot be found.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			if retryPermanent && !retryFailed && !force {
 				return fmt.Errorf("--retry-permanent requires --retry-failed (or --force)")
@@ -75,7 +82,7 @@ sidecar. A second pass catches up companions of already-completed videos.
 				MaxAttempts: maxAttempts, Timeout: timeout, RetryFailed: retryFailed, RetryPermanent: retryPermanent,
 				Force: force, Limit: limit, SkipThumbnails: skipThumbs, SkipSubtitles: skipSubs, SkipMetadata: skipMeta,
 				CompanionsOnly: companionsOnly, MinFreeBytes: uint64(minFreeGB * 1e9), UserAgent: cfg.UserAgent,
-				Version: Version,
+				Version: Version, FFmpegPath: ffmpegPath,
 				ProgressFn: func(s downloader.Stats) {
 					secs := s.Elapsed.Seconds()
 					if secs < 0.001 {
@@ -89,7 +96,7 @@ sidecar. A second pass catches up companions of already-completed videos.
 			})
 			stats, err := dl.Run(cmd.Context())
 			if errors.Is(err, context.Canceled) {
-				stderrf(cmd, "interrupted: in-flight results flushed, partial .part files kept for resume\n")
+				stderrf(cmd, "interrupted: in-flight results flushed, partial .part/.ts.part files kept for resume\n")
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "download summary: completed=%d existing=%d resumed=%d failed=%d permanent=%d companions_ok=%d companions_failed=%d sidecars=%d bytes=%s elapsed=%s\n",
 				stats.Completed, stats.Existing, stats.Resumed, stats.Failed, stats.PermanentFailed,
@@ -122,6 +129,7 @@ sidecar. A second pass catches up companions of already-completed videos.
 	f.BoolVar(&skipSubs, "skip-subtitles", false, "Do not download subtitles")
 	f.BoolVar(&skipMeta, "skip-metadata", false, "Do not write <uuid>.meta.json sidecars")
 	f.BoolVar(&companionsOnly, "companions-only", false, "Only fetch companions/sidecars for already-completed videos")
+	f.StringVar(&ffmpegPath, "ffmpeg", cfg.FFmpegPath, "ffmpeg binary for lossless HLS -> MP4 remux (ARCXP_VIDEO_FFMPEG)")
 
 	rootCmd.AddCommand(cmd)
 }

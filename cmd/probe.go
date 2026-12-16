@@ -33,7 +33,9 @@ func init() {
 		Long: `Sends parallel HTTP HEAD requests (falling back to a 1-byte ranged GET when HEAD is
 rejected) for pending and transiently failed videos (or --all) and reports how many
 are live (2xx) with their total Content-Length, how many are dead (403/404/410), and
-how many hit transient errors. --mark-dead records dead videos as permanent failures
+how many hit transient errors. HLS (.m3u8) videos are checked for liveness only: the
+playlist's Content-Length is a few hundred bytes of text, so their live bytes come
+from declared_size (streams[].filesize) and are reported separately as hls_live. --mark-dead records dead videos as permanent failures
 so download never wastes requests on them.`,
 		RunE: func(cmd *cobra.Command, args []string) error {
 			reg, err := loadRegistry()
@@ -73,6 +75,10 @@ so download never wastes requests on them.`,
 				fmt.Fprintf(out, "  checked=%d  live=%d  dead=%d  transient=%d\n", stats.Checked, stats.Live, stats.Dead, stats.Transient)
 				fmt.Fprintf(out, "  live_bytes=%s (%d)  live_unknown_size=%d  declared_bytes=%s\n",
 					formatBytes(stats.LiveBytes), stats.LiveBytes, stats.LiveUnknownSize, formatBytes(stats.DeclaredBytes))
+				if stats.HLSLive > 0 {
+					fmt.Fprintf(out, "  hls_live=%d  hls_live_bytes=%s (declared_size; included in live_bytes)  hls_live_unknown_size=%d\n",
+						stats.HLSLive, formatBytes(stats.HLSLiveDeclaredBytes), stats.HLSLiveUnknownSize)
+				}
 				keys := make([]string, 0, len(stats.ByStatus))
 				for k := range stats.ByStatus {
 					keys = append(keys, k)

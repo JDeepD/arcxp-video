@@ -53,6 +53,12 @@ type Options struct {
 	ProgressFn       func(Stats)
 	HTTPClient       *http.Client // optional override for tests
 	Version          string
+
+	// FFmpegPath is the ffmpeg binary used to remux HLS downloads (default "ffmpeg").
+	FFmpegPath string
+	// SegmentRetryBase is the first backoff between transient HLS segment
+	// retries (doubling per try, default 1s).
+	SegmentRetryBase time.Duration
 }
 
 // Stats summarizes a download run.
@@ -81,6 +87,7 @@ type Downloader struct {
 	byteLimiter *rate.Limiter
 	backoff     backoff
 	diskFree    func(string) (uint64, bool)
+	ffmpegPath  string // resolved by checkFFmpeg
 
 	fatalMu  sync.Mutex
 	fatalErr error
@@ -125,6 +132,12 @@ func New(st *store.Store, opts Options) *Downloader {
 	}
 	if opts.UserAgent == "" {
 		opts.UserAgent = "arcxp-video/1.0"
+	}
+	if opts.FFmpegPath == "" {
+		opts.FFmpegPath = "ffmpeg"
+	}
+	if opts.SegmentRetryBase <= 0 {
+		opts.SegmentRetryBase = time.Second
 	}
 
 	client := opts.HTTPClient
@@ -196,6 +209,10 @@ func (d *Downloader) Run(ctx context.Context) (Stats, error) {
 		return Stats{}, fmt.Errorf("create pool dir %q: %w", d.opts.PoolDir, err)
 	}
 	if _, err := d.st.RequeueInProgress(); err != nil {
+		return Stats{}, err
+	}
+	// Fail fast (before any work) when HLS videos are queued but ffmpeg is missing.
+	if err := d.checkFFmpeg(); err != nil {
 		return Stats{}, err
 	}
 
@@ -505,7 +522,13 @@ func (d *Downloader) checkDisk(job store.DownloadJob, destPath string) error {
 	need := d.opts.MinFreeBytes
 	if job.DeclaredSize > 0 {
 		remaining := job.DeclaredSize
-		if info, err := os.Stat(partPath(destPath)); err == nil {
+		part := partPath(destPath)
+		if job.IsHLS() {
+			part = tsPartPath(destPath)
+			// The lossless remux briefly needs a second copy next to the .ts.part.
+			need += uint64(job.DeclaredSize)
+		}
+		if info, err := os.Stat(part); err == nil {
 			remaining -= info.Size()
 		}
 		if remaining > 0 {
@@ -519,8 +542,10 @@ func (d *Downloader) checkDisk(job store.DownloadJob, destPath string) error {
 	return nil
 }
 
-// downloadVideoWithRetry fetches a video, retrying inline on 429/503 after the
-// shared Retry-After backoff (up to MaxAttempts tries) without consuming attempts.
+// downloadVideoWithRetry fetches a video (progressive MP4, or HLS segments +
+// ffmpeg remux), retrying inline on 429/503 after the shared Retry-After backoff
+// (up to MaxAttempts tries) without consuming attempts. HLS retries resume from
+// the last checkpointed segment.
 func (d *Downloader) downloadVideoWithRetry(ctx context.Context, job store.DownloadJob, destPath string) store.DownloadResult {
 	for try := 0; ; try++ {
 		if err := d.backoff.wait(ctx); err != nil {
@@ -531,7 +556,12 @@ func (d *Downloader) downloadVideoWithRetry(ctx context.Context, job store.Downl
 				return restoreJobResult(job)
 			}
 		}
-		out := d.fetchVideo(ctx, job, destPath)
+		var out fetchOutcome
+		if job.IsHLS() {
+			out = d.fetchHLS(ctx, job, destPath)
+		} else {
+			out = d.fetchVideo(ctx, job, destPath)
+		}
 		if out.err != nil && (errors.Is(out.err, context.Canceled) || ctx.Err() != nil) {
 			return restoreJobResult(job)
 		}
@@ -559,7 +589,7 @@ func (d *Downloader) downloadVideoWithRetry(ctx context.Context, job store.Downl
 		}
 		return store.DownloadResult{
 			RemoteID: job.RemoteID, VideoTouched: true, Status: store.StatusCompleted,
-			HTTPStatus: out.status, FileSize: out.size, MimeType: out.mime, ETag: out.etag,
+			HTTPStatus: out.status, FileSize: out.size, MimeType: out.mime, ETag: out.etag, ClearETag: out.hls,
 			SHA256: out.sha256, MD5: out.md5, IncAttempt: true,
 		}
 	}

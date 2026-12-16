@@ -11,8 +11,25 @@ import (
 	"github.com/jdeepd/arcxp-video/internal/store"
 )
 
-// NoProgressiveMP4 is recorded on canonical videos whose streams[] has no MP4 rendition.
-const NoProgressiveMP4 = "no progressive MP4 rendition in streams[]"
+// Reasons recorded on canonical videos whose streams[] has no rendition allowed
+// by --rendition (permanent failures; a reseed with another mode requeues them).
+const (
+	NoProgressiveMP4 = "no progressive MP4 rendition in streams[]"
+	NoHLSStream      = "no HLS (.m3u8) rendition in streams[]"
+	NoMatchingStream = "no matching stream in streams[]"
+)
+
+// NoStreamReason returns the permanent-failure reason for a rendition mode.
+func NoStreamReason(rendition string) string {
+	switch rendition {
+	case arcans.RenditionMP4:
+		return NoProgressiveMP4
+	case arcans.RenditionHLS:
+		return NoHLSStream
+	default:
+		return NoMatchingStream
+	}
+}
 
 // Builder converts parsed Arc documents into seed rows with canonical pool paths.
 type Builder struct {
@@ -75,12 +92,13 @@ func (b Builder) FromVideo(v *arcans.Video, canonical bool, refs []store.SeedRef
 	}
 	if v.HasStream {
 		sv.StreamURL = v.Stream.URL
+		sv.StreamType = store.NormalizeStreamType(v.StreamKind, v.Stream.URL)
 		sv.StreamWidth = int(v.Stream.Width)
 		sv.StreamHeight = int(v.Stream.Height)
 		sv.StreamBitrate = int(v.Stream.Bitrate)
 		sv.DeclaredSize = int64(v.Stream.Filesize)
 	} else if canonical {
-		sv.NoStreamReason = NoProgressiveMP4
+		sv.NoStreamReason = NoStreamReason(b.Select.Rendition)
 	} else {
 		sv.Unresolved = true
 	}
